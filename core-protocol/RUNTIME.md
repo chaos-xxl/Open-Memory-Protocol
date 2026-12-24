@@ -161,6 +161,7 @@ Some fields are the memory system's, never the agent's: the ones that would let 
 - `version` (SPEC.md I-4) stays optional and informational: a store MAY carry it for display or audit, and sync preserves it untouched. Where SPEC.md keys a rule on `version` (U-5, U-6, U-10, U-14), a store that mints `rev` keys it on `rev`: `identifier` plus `rev` is unique in a full-history export, a tombstone names the `rev` it covers, and a retry is matched on `origin` plus `identifier` plus `rev`.
 - A revision MAY carry `ancestors`: the `rev`s reachable from it through `supersedes` links, nearest first (its parents, then theirs, breadth-first, deduplicated, never its own `rev`), as the sync binding defines it. `supersedes` is the edge; `ancestors` is the shortcut that keeps the order of edits when a middle revision is missing, pruned or emptied by a forget, and lets a receiver tell in one step that a revision it holds is older. A store that prunes history or serves emptied revisions SHOULD mint it with at least 32 entries; a truncated list that fails to connect two revisions makes them concurrent, which loses nothing. It is the system's (1.2), outside the checksum, and MAY be shown to the harness (1.1).
 - A **head** is a revision no held revision supersedes. **Receiving rule.** Whatever surface a revision arrives by, the store applies, per space where it has spaces (5.1), these steps in order: forgotten (a tombstone covers it) → already held → stale (superseded by a current head, by `supersedes` or by `ancestors`) → apply. When the new revision supersedes no current head and none supersedes it, both stay heads and the store records a **conflict** under an opaque id it assigns: `remember` returns it on `branched` (4.1), `recall` and `lookup` carry it per head (4.2, 4.3) and a system that offers `list_conflicts` lists it there (5.3). A store MUST keep every concurrent head until a resolution revision exists. A store MAY resolve a conflict itself, and how it detects or resolves conflicts stays with the implementation; what it MUST NOT do is drop a head silently. A resolution is a new revision whose `supersedes` names every head, with `provenance` naming the resolver (`kind: system` for an automatic one), so that every peer learns which head won and why.
+- **Refusal on `remember`.** A system MAY declare `runtime.concurrent_writes: "refuse"` (4.7). If a valid, authorized `remember` would otherwise return `branched`, that system MUST reject the write before accepting or queuing it (4.1). It MUST preserve all existing heads and MUST NOT create a revision or a conflict id. This exception applies only to `remember`. Revisions received through sync (6.3) still follow the receiving rule above.
 - The sync binding's `auto` step is sync-only; a runtime surface need not carry it (6.3).
 
 ### 3.3 Provenance on write
@@ -270,9 +271,9 @@ type RememberResponse = {
 
 type Receipt = {
   outcome: "created" | "updated" | "branched" | "queued" | "rejected";
-  heads?: string[];                   // on branched: every current head
+  heads?: string[];                   // every current head on branched or rejection for conflict
   conflict?: string;                  // on branched: the conflict id (3.2)
-  reason?: "unknown_identifier" | "forgotten" | "stale" | "forbidden" | "invalid";   // on rejected
+  reason?: "unknown_identifier" | "forgotten" | "stale" | "forbidden" | "invalid" | "conflict";   // on rejected
   ignored?: string[];                 // fields dropped under system_fields: ignore (1.2)
 };
 ```
@@ -289,7 +290,8 @@ type Receipt = {
 
 - A request MAY carry only the fields of `RememberRequest` and dot-prefixed extension fields (I-21, stored as sent); a system that extends the signature declares the extra fields (4.7). Every other standard field of SPEC.md 1.2 is the system's (1.2): it assigns `identifier` (3.1), `rev`, `ancestors`, `scope`, `provenance`, `checksum`, `created_at`, `consent` and `risk`, and sets or leaves absent `version` and `weight`. On a create the revision's `origin` is the system's own; on a revise it is the memory's, so a request `origin` names an existing memory and is never written.
 - `supersedes` is the only way a `remember` names parents; the system writes each entry as a self-targeting `supersedes` link on the new revision (3.2). A `links` entry targeting the request's own `identifier` with `rel: supersedes` is a system field (1.2).
-- `identifier` with `supersedes` is a revision and lands by the receiving rule of 3.2: forgotten → `rejected`, `reason: forgotten`; stale → `rejected`, `reason: stale`; apply → `updated`; a second head remains → `branched`, with `heads` and `conflict`. `identifier` unknown to the system is `rejected` with `reason: unknown_identifier`, since a caller does not mint identifiers. `identifier` without `supersedes`, `supersedes` without `identifier`, or a `supersedes` entry that names no revision of that memory, is `rejected` with `reason: invalid`. A `space` the caller cannot write, or an `identifier` the caller cannot read, is `rejected` with `reason: forbidden`. `identifier` absent creates a memory.
+- `identifier` with `supersedes` is a revision and lands by the receiving rule of 3.2: forgotten → `rejected`, `reason: forgotten`; stale → `rejected`, `reason: stale`; apply → `updated`; a second head would remain → `branched`, with `heads` and `conflict`, unless the system declares refusal (3.2). `identifier` unknown to the system is `rejected` with `reason: unknown_identifier`, since a caller does not mint identifiers. `identifier` without `supersedes`, `supersedes` without `identifier`, or a `supersedes` entry that names no revision of that memory, is `rejected` with `reason: invalid`. A `space` the caller cannot write, or an `identifier` the caller cannot read, is `rejected` with `reason: forbidden`. `identifier` absent creates a memory.
+- On refusal under 3.2, the system MUST return `receipt.outcome: "rejected"`, `receipt.reason: "conflict"` and `receipt.heads` listing all current head revisions in the target space at the time of the check. It MUST omit `identifier`, `rev` and `receipt.conflict`. A caller without read access MUST NOT receive head identifiers. The caller can use `lookup` (4.3) to read the current state before deciding whether to try again.
 - The receiving rule runs before any outcome is returned. A system MAY then finish the write later (indexing, embedding or the like) and return `queued` at once with final `identifier` and `rev`; the deferred work MUST NOT reject the revision, and until it finishes `lookup` by the caller returns the revision and `recall` need not. A write that awaits a person's review is a `proposed` promotion (5.3), not a `queued` remember.
 - `session_id` is part of both signatures: a system SHOULD accept it and MAY ignore it, on `remember` and `recall` alike.
 - `body` alone is a valid request: a bare string is read as `{ "body": <string>, "media_type": "text/plain" }`.
@@ -494,7 +496,14 @@ type DecoratedTurn = {
 
 ### 4.7 Capability declaration
 
-A system that claims a profile of Part 7 MUST declare what it implements, in a JSON object the binding carries (a server's instructions, an HTTP `GET /omp/info`, a CLI `info` command):
+A system that claims a profile of Part 7 MUST declare what it implements, in a JSON object the binding carries (a server's instructions, an HTTP `GET /omp/info`, a CLI `info` command).
+
+`runtime.concurrent_writes` defaults to `"branch"` (3.2). A system declaring `"refuse"` MUST set `runtime.concurrent_writes_scope` to `"store"` or `"runtime"`. The head check and acceptance of a `remember` MUST be atomic with respect to the writers covered by that scope.
+
+- `"store"` covers all writers to the same memory in the same space, through any interface.
+- `"runtime"` covers writers using this runtime, including separate processes. Other writers can intervene.
+
+**Example.**
 
 ```json
 {
@@ -503,6 +512,8 @@ A system that claims a profile of Part 7 MUST declare what it implements, in a J
     "calls": { "remember": true, "recall": true, "lookup": "harness-only", "forget": "harness-only", "observe": false, "decorate": true },
     "bindings": ["tools", "http"],
     "system_fields": "reject",
+    "concurrent_writes": "refuse",
+    "concurrent_writes_scope": "runtime",
     "recall": { "shape": false, "extra_parameters": ["language"], "risk_assessed": true },
     "async_remember": true
   },
@@ -622,6 +633,12 @@ A federation layer fans `recall` out to several servers that implement Part 4 an
 | **sync** | the sync draft's Reader, Peer or Server level (6.3) |
 
 `consent` and `risk` (1.1) are optional in every profile. Auditability is a property of a memory, not of a system: `auditable` (SPEC.md I-13) is computed per memory at read time, and SPEC.md's audit profile (3.7) is, for a runtime system, the profile in which every memory it serves is `auditable: true`.
+
+**Runtime example (3.2, 4.1, 4.7).** Two authorized callers read `r1`, the only head of a memory. The first replaces it with `r2`. The second submits a different edit with `supersedes: ["r1"]` while `r2` is still the only head. By default the second edit branches. With `"refuse"` the system leaves `r2` as the only head and returns the following receipt.
+
+```json
+{ "receipt": { "outcome": "rejected", "reason": "conflict", "heads": ["r2"] } }
+```
 
 ## Part 8. Open questions
 
